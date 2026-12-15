@@ -38,6 +38,12 @@ class Params:
     texture_len: float = 25.0     # smoothing length along the texture axis (px)
     min_noise_pixels: int = 20    # drop tiny isolated components
     max_line_fraction: float = 0.06  # busy-surface guard: max share of line pixels
+    max_spread: float = 0.6       # ...and only if lines are spread over this much of the image
+    # region of interest (fractions of the image that are cut away)
+    crop_left: float = 0.0
+    crop_top: float = 0.0
+    crop_right: float = 0.0
+    crop_bottom: float = 0.0
     # fractal analysis
     window: int = 96
     step: int = 48
@@ -46,7 +52,7 @@ class Params:
     min_region_pixels: int = 60
     min_elongation: float = 2.5
     min_length: float = 20.0      # px, short fragments are not cracks
-    max_thickness: float = 12.0   # px, mean thickness = area / length
+    max_thickness: float = 12.0   # px, typical local line width
     min_contrast: float = 0.08    # 0..1 gray-level difference vs surroundings
 
 
@@ -69,6 +75,22 @@ def load_image(data: bytes, max_side: int) -> Image.Image:
 
 def to_gray(image: Image.Image) -> np.ndarray:
     return np.asarray(image.convert("L"), dtype=np.float32) / 255.0
+
+
+def crop_box(width: int, height: int, p: Params) -> tuple[int, int, int, int]:
+    left = int(width * p.crop_left)
+    top = int(height * p.crop_top)
+    right = width - int(width * p.crop_right)
+    bottom = height - int(height * p.crop_bottom)
+    if right - left < 64 or bottom - top < 64:      # never crop to nothing
+        return 0, 0, width, height
+    return left, top, right, bottom
+
+
+def prepare_image(data: bytes, p: Params) -> Image.Image:
+    """Load, limit the size and cut away everything outside the region of interest."""
+    image = load_image(data, p.max_side)
+    return image.crop(crop_box(image.width, image.height, p))
 
 
 # ----------------------------------------------------------------------------
@@ -102,6 +124,23 @@ def suppress_oriented_texture(
     if energy_x / energy_y >= ratio:           # vertical streaks
         return smooth - ndi.gaussian_filter(smooth, (length, 0.0)), "vertical"
     return smooth, "none"
+
+
+def line_spread(mask: np.ndarray, cell: int = 32) -> float:
+    """Share of image cells that contain any line pixel.
+
+    Texture is spread over the whole image; a crack, however dense, stays local.
+    """
+    height, width = mask.shape
+    h, w = (height // cell) * cell, (width // cell) * cell
+    if h == 0 or w == 0:
+        return float(mask.any())
+    cells = mask[:h, :w].reshape(h // cell, cell, w // cell, cell).any(axis=(1, 3))
+    return float(cells.mean())
+
+
+def is_busy(mask: np.ndarray, p: Params) -> bool:
+    return bool(mask.mean() > p.max_line_fraction and line_spread(mask) > p.max_spread)
 
 
 def hysteresis(z: np.ndarray, high: float, low: float) -> np.ndarray:
@@ -261,7 +300,12 @@ def analyze_regions(
         ys = ys + slices[0].start
         xs = xs + slices[1].start
 
-        length, elongation, thickness = region_shape(ys, xs)
+        length, elongation, _ = region_shape(ys, xs)
+        padded = np.pad(sub, 1)
+        dist = ndi.distance_transform_edt(padded)[padded]
+        # Typical local line width. Unlike area/length this stays correct for
+        # branched cracks, whose length is under-estimated by the principal axis.
+        thickness = max(1.0, 2.0 * float(np.percentile(dist, 90)))
         contrast = region_contrast(smooth, labels, label_id, slices, p.line_type)
         passes = (
             elongation >= p.min_elongation
@@ -319,10 +363,10 @@ def analyze_image(image: Image.Image, p: Params) -> dict:
     z = robust_z(ridge)
     high = p.ridge_z
     raw_mask = hysteresis(z, high, max(1.5, 0.5 * high))
-    busy = raw_mask.mean() > p.max_line_fraction
+    busy = is_busy(raw_mask, p)
     # Busy surface (grain, concrete, dirt): raise the thresholds until the line
     # density is plausible for a few cracks instead of a texture.
-    while raw_mask.mean() > p.max_line_fraction and high < 16:
+    while is_busy(raw_mask, p) and high < 16:
         high *= 1.15
         raw_mask = hysteresis(z, high, max(1.5, 0.5 * high))
     mask = remove_small_components(raw_mask, p.min_noise_pixels)
@@ -347,7 +391,7 @@ def analyze_image(image: Image.Image, p: Params) -> dict:
 @st.cache_data(show_spinner=False, max_entries=64)
 def analyze_cached(data: bytes, params: dict) -> dict:
     p = params_from_dict(params)
-    image = load_image(data, p.max_side)
+    image = prepare_image(data, p)
     result = analyze_image(image, p)
     result["size"] = image.size
     return result
@@ -528,69 +572,152 @@ VERDICT_TEXT = {
 }
 
 
+# Widget defaults (keys are Streamlit widget keys). Presets override these.
+DEFAULTS: dict = {
+    "max_side": 1000,
+    "line_type": "dark",
+    "blur": 1.5,
+    "bg_sigma": 12.0,
+    "ridge_z": 4.0,
+    "suppress_texture": True,
+    "min_noise": 20,
+    "max_share": 6.0,
+    "window": 96,
+    "step": 48,
+    "fd_threshold": 1.15,
+    "min_pixels": 60,
+    "min_length": 20,
+    "min_elong": 2.5,
+    "max_thick": 12.0,
+    "min_contrast": 0.08,
+}
+CROP_DEFAULTS = {"crop_l": 0, "crop_t": 0, "crop_r": 0, "crop_b": 0}
+
+# Starting points only. They are NOT validated on real parts: calibrate each
+# material with the Batch evaluation tab before relying on any of them.
+PRESETS: dict[str, dict] = {
+    "General (default)": {},
+    "Glass: dark cracks on light / backlit": {
+        "line_type": "dark", "blur": 1.0, "suppress_texture": False,
+        "max_share": 15.0, "max_thick": 25.0, "min_elong": 1.5,
+    },
+    "Glass: bright cracks on dark background": {
+        "line_type": "bright", "blur": 1.0, "suppress_texture": False,
+        "max_share": 10.0, "max_thick": 25.0, "min_elong": 1.5,
+    },
+    "Ceramic / glazed tile": {
+        "line_type": "dark", "blur": 1.0, "ridge_z": 3.5,
+        "suppress_texture": False, "min_contrast": 0.06,
+    },
+    "Brushed / machined surface": {
+        "line_type": "dark", "blur": 1.5, "ridge_z": 4.5,
+        "suppress_texture": True,
+    },
+}
+
+
+def build_params(v: dict) -> Params:
+    """Map widget values to Params (kept separate from Streamlit for testing)."""
+    return Params(
+        max_side=int(v["max_side"]), blur=float(v["blur"]),
+        line_type=v["line_type"], bg_sigma=float(v["bg_sigma"]),
+        ridge_z=float(v["ridge_z"]), suppress_texture=bool(v["suppress_texture"]),
+        min_noise_pixels=int(v["min_noise"]),
+        max_line_fraction=float(v["max_share"]) / 100.0,
+        window=int(v["window"]), step=int(v["step"]),
+        fd_threshold=float(v["fd_threshold"]),
+        min_region_pixels=int(v["min_pixels"]), min_length=float(v["min_length"]),
+        min_elongation=float(v["min_elong"]), max_thickness=float(v["max_thick"]),
+        min_contrast=float(v["min_contrast"]),
+        crop_left=v.get("crop_l", 0) / 100.0, crop_top=v.get("crop_t", 0) / 100.0,
+        crop_right=v.get("crop_r", 0) / 100.0, crop_bottom=v.get("crop_b", 0) / 100.0,
+    )
+
+
+def apply_preset() -> None:
+    st.session_state.update({**DEFAULTS, **PRESETS[st.session_state["preset"]]})
+
+
 def sidebar_params() -> Params:
+    for key, value in {**DEFAULTS, **CROP_DEFAULTS}.items():
+        st.session_state.setdefault(key, value)
+
     with st.sidebar:
+        st.header("Preset")
+        st.selectbox(
+            "Material / setup", list(PRESETS), key="preset", on_change=apply_preset,
+            help="Starting points for common setups. They are not validated on "
+                 "real parts; adjust them and check with the Batch evaluation tab.",
+        )
+
         st.header("Image")
-        max_side = st.select_slider(
-            "Max image side (px)",
-            options=[600, 800, 1000, 1200, 1400],
-            value=1000,
+        st.select_slider(
+            "Max image side (px)", options=[600, 800, 1000, 1200, 1400],
+            key="max_side",
             help="Photos are downscaled to this size so pixel-based settings "
                  "behave the same for different cameras.",
         )
+        with st.expander("Analysed area (crop)"):
+            st.caption(
+                "Cut away the part outline, background, labels or reflections at "
+                "the border. Percent of the image removed from each side."
+            )
+            c1, c2 = st.columns(2)
+            c1.slider("Left %", 0, 40, key="crop_l")
+            c2.slider("Right %", 0, 40, key="crop_r")
+            c1.slider("Top %", 0, 40, key="crop_t")
+            c2.slider("Bottom %", 0, 40, key="crop_b")
 
         st.header("Line detection")
-        line_type = st.radio(
-            "Crack appearance",
-            ["dark", "bright", "both"],
-            horizontal=True,
+        st.radio(
+            "Crack appearance", ["dark", "bright", "both"], horizontal=True,
+            key="line_type",
             help="Dark: crack darker than the surface. Bright: lighter lines.",
         )
-        blur = st.slider("Noise reduction (sigma)", 0.0, 4.0, 1.5, 0.1)
-        bg_sigma = st.slider(
-            "Background scale", 5.0, 40.0, 12.0, 1.0,
+        st.slider("Noise reduction (sigma)", 0.0, 4.0, step=0.1, key="blur")
+        st.slider(
+            "Background scale", 5.0, 40.0, step=1.0, key="bg_sigma",
             help="Lines thinner than this are compared with their local background.",
         )
-        ridge_z = st.slider(
-            "Line strength threshold", 2.0, 10.0, 4.0, 0.5,
+        st.slider(
+            "Line strength threshold", 2.0, 10.0, step=0.5, key="ridge_z",
             help="In robust standard deviations of the surface. "
                  "Higher selects only stronger lines.",
         )
-        min_noise = st.slider("Remove components smaller than", 5, 100, 20, 5)
-        max_fraction = st.slider(
-            "Busy-surface guard (max line share, %)", 1.0, 15.0, 6.0, 0.5,
-            help="If more of the image than this looks like lines, the surface is "
-                 "treated as textured: thresholds are raised and the verdict is "
-                 "capped at REVIEW.",
+        st.checkbox(
+            "Suppress oriented texture (brushing)", key="suppress_texture",
+            help="Removes long parallel streaks. Switch off for glass and glazed "
+                 "ceramics, where long straight cracks could be removed too.",
+        )
+        st.slider("Remove components smaller than", 5, 100, step=5, key="min_noise")
+        st.slider(
+            "Busy-surface guard (max line share, %)", 1.0, 15.0, step=0.5,
+            key="max_share",
+            help="If more than this share of the image looks like lines AND they "
+                 "are spread over most of it, the surface is treated as textured: "
+                 "thresholds are raised and the verdict is capped at REVIEW.",
         )
 
         st.header("Fractal analysis")
-        window = st.selectbox("Analysis window", [64, 96, 128], index=1)
-        step = st.selectbox("Window step", [32, 48, 64], index=1)
-        fd_threshold = st.slider("FD alert threshold", 1.00, 1.95, 1.15, 0.01)
+        st.selectbox("Analysis window", [64, 96, 128], key="window")
+        st.selectbox("Window step", [32, 48, 64], key="step")
+        st.slider("FD alert threshold", 1.00, 1.95, step=0.01, key="fd_threshold")
 
         st.header("Crack-like filters")
-        min_pixels = st.slider("Minimum region pixels", 10, 500, 60, 10)
-        min_length = st.slider("Minimum crack length (px)", 10, 300, 20, 5)
-        min_elong = st.slider(
-            "Minimum elongation", 1.0, 8.0, 2.5, 0.1,
+        st.slider("Minimum region pixels", 10, 500, step=10, key="min_pixels")
+        st.slider("Minimum crack length (px)", 10, 300, step=5, key="min_length")
+        st.slider(
+            "Minimum elongation", 1.0, 8.0, step=0.1, key="min_elong",
             help="Ratio of principal axes (orientation independent).",
         )
-        max_thick = st.slider(
-            "Maximum mean thickness (px)", 2.0, 60.0, 12.0, 1.0,
-            help="Rejects broad dark areas and shadows. Long thin cracks pass at "
-                 "any length and orientation.",
+        st.slider(
+            "Maximum line width (px)", 2.0, 60.0, step=1.0, key="max_thick",
+            help="Typical local width of the region. Rejects broad dark areas and "
+                 "shadows; long thin cracks pass at any length and orientation.",
         )
-        min_contrast = st.slider("Minimum contrast", 0.0, 0.5, 0.08, 0.01)
+        st.slider("Minimum contrast", 0.0, 0.5, step=0.01, key="min_contrast")
 
-    return Params(
-        max_side=max_side, blur=blur, line_type=line_type, bg_sigma=bg_sigma,
-        ridge_z=ridge_z, min_noise_pixels=min_noise,
-        max_line_fraction=max_fraction / 100.0, window=window, step=step,
-        fd_threshold=fd_threshold, min_region_pixels=min_pixels,
-        min_elongation=min_elong, min_length=float(min_length),
-        max_thickness=max_thick, min_contrast=min_contrast,
-    )
+    return build_params(dict(st.session_state))
 
 
 def params_frame(p: Params) -> pd.DataFrame:
@@ -613,12 +740,24 @@ def single_image_tab(p: Params) -> None:
         return
 
     try:
-        image = load_image(data, p.max_side)
+        image = prepare_image(data, p)
         with st.spinner("Analysing..."):
             result = analyze_cached(data, asdict(p))
     except Exception as exc:  # corrupt or unsupported file
         st.error(f"Could not process this image: {exc}")
         return
+
+    if p.crop_left or p.crop_top or p.crop_right or p.crop_bottom:
+        with st.expander("Analysed area (crop preview)"):
+            full = load_image(data, p.max_side)
+            box = crop_box(full.width, full.height, p)
+            preview = full.copy()
+            ImageDraw.Draw(preview).rectangle(box, outline=(37, 99, 235), width=3)
+            st.image(preview, width=360)
+            st.caption(
+                "Only the area inside the blue rectangle is analysed. "
+                "Region coordinates below are relative to that area."
+            )
 
     regions = result["regions"]
     flagged_n = sum(r["Decision"] == "Suspicious crack-like region" for r in regions)
